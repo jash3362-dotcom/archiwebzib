@@ -1,12 +1,16 @@
--- ARCHIWEBZIB v1.0 — initial Supabase schema
--- Apply using Supabase SQL Editor. Review before production deployment.
+-- ARCHIWEBZIB v1.1 — complete initial Supabase schema
+-- Fresh-project migration. Run once in a NEW Supabase project after review.
+-- This is a replacement for the previous 0001_initial_schema.sql, not an incremental patch.
 
 create extension if not exists pgcrypto;
 
 -- Roles are assigned only through trusted app_metadata by a project owner.
 create or replace function public.is_platform_admin()
 returns boolean
-language sql stable
+language sql
+stable
+security invoker
+set search_path = ''
 as $$
   select coalesce((auth.jwt() -> 'app_metadata' ->> 'platform_role') = 'admin', false);
 $$;
@@ -129,15 +133,33 @@ returns boolean
 language sql
 stable
 security definer
-set search_path = public
+set search_path = ''
 as $$
   select exists (
     select 1 from public.verification_requests v
     where v.user_id = target_user_id and v.status = 'approved'
   );
 $$;
-revoke all on function public.is_verified_member(uuid) from public;
+revoke all on function public.is_verified_member(uuid) from public, anon;
 grant execute on function public.is_verified_member(uuid) to authenticated;
+
+-- Checks blocks in either direction without exposing another member's block list.
+create or replace function public.users_are_blocked(user_a uuid, user_b uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.user_blocks b
+    where (b.blocker_id = user_a and b.blocked_id = user_b)
+       or (b.blocker_id = user_b and b.blocked_id = user_a)
+  );
+$$;
+revoke all on function public.users_are_blocked(uuid, uuid) from public, anon;
+grant execute on function public.users_are_blocked(uuid, uuid) to authenticated;
 
 -- Public view exposes only explicitly public profile fields.
 create or replace view public.public_profiles
@@ -160,18 +182,35 @@ from public.skill_listings l
 join public.profiles p on p.id = l.owner_id
 where l.is_active = true and public.is_verified_member(p.id);
 
+grant select on public.public_profiles to authenticated;
+grant select on public.public_skill_listings to authenticated;
+
 -- Updated timestamp helper.
 create or replace function public.set_updated_at()
 returns trigger language plpgsql as $$
 begin new.updated_at = now(); return new; end;
 $$;
 
+drop trigger if exists profiles_updated_at on public.profiles;
 create trigger profiles_updated_at before update on public.profiles
 for each row execute function public.set_updated_at();
+drop trigger if exists skill_listings_updated_at on public.skill_listings;
 create trigger skill_listings_updated_at before update on public.skill_listings
 for each row execute function public.set_updated_at();
+drop trigger if exists exchange_requests_updated_at on public.exchange_requests;
 create trigger exchange_requests_updated_at before update on public.exchange_requests
 for each row execute function public.set_updated_at();
+
+-- Foreign-key and common-filter indexes.
+create index if not exists verification_requests_user_status_idx on public.verification_requests (user_id, status);
+create index if not exists skill_listings_owner_active_idx on public.skill_listings (owner_id, is_active);
+create index if not exists skill_listings_skill_type_idx on public.skill_listings (skill_id, skill_type);
+create index if not exists exchange_requests_requester_created_idx on public.exchange_requests (requester_id, created_at desc);
+create index if not exists exchange_requests_recipient_created_idx on public.exchange_requests (recipient_id, created_at desc);
+create index if not exists exchange_sessions_exchange_idx on public.exchange_sessions (exchange_id);
+create index if not exists reviews_subject_created_idx on public.reviews (subject_id, created_at desc);
+create index if not exists member_reports_status_created_idx on public.member_reports (status, created_at desc);
+create index if not exists user_blocks_blocked_idx on public.user_blocks (blocked_id);
 
 -- Prevent members from changing another person's identity or verification state.
 alter table public.profiles enable row level security;
@@ -186,9 +225,15 @@ alter table public.member_reports enable row level security;
 alter table public.audit_events enable row level security;
 
 -- Profiles: public profile data only; a user edits only their own row.
-create policy "Verified members read profiles; users read own profile"
+create policy "Verified members read verified profiles; users read own profile"
 on public.profiles for select to authenticated
-using (id = auth.uid() or public.is_verified_member(auth.uid()));
+using (
+  id = auth.uid()
+  or (
+    public.is_verified_member(auth.uid())
+    and public.is_verified_member(id)
+  )
+);
 create policy "Users create own profile"
 on public.profiles for insert to authenticated with check (id = auth.uid());
 create policy "Users update own profile"
@@ -243,6 +288,7 @@ with check (
   and requester_id <> recipient_id
   and public.is_verified_member(auth.uid())
   and public.is_verified_member(recipient_id)
+  and not public.users_are_blocked(requester_id, recipient_id)
   and exists (select 1 from public.skill_listings l where l.id = target_skill_id and l.owner_id = recipient_id and l.is_active = true)
 );
 -- Exchange state changes are deliberately admin/server-mediated in v1.
@@ -267,6 +313,7 @@ with check (
     select 1 from public.exchange_requests e
     where e.id = exchange_id and e.status = 'accepted'
       and (e.requester_id = auth.uid() or e.recipient_id = auth.uid())
+      and not public.users_are_blocked(e.requester_id, e.recipient_id)
   )
 );
 create policy "Admins update sessions"
@@ -275,8 +322,13 @@ using (public.is_platform_admin())
 with check (public.is_platform_admin());
 
 -- Reviews: participants can read; only participants can review a completed exchange.
-create policy "Authenticated read reviews"
-on public.reviews for select to authenticated using (true);
+create policy "Exchange participants read reviews"
+on public.reviews for select to authenticated
+using (
+  author_id = auth.uid()
+  or subject_id = auth.uid()
+  or public.is_platform_admin()
+);
 create policy "Participants review completed exchanges"
 on public.reviews for insert to authenticated
 with check (
@@ -298,9 +350,15 @@ on public.user_blocks for insert to authenticated with check (blocker_id = auth.
 create policy "Users unblock others"
 on public.user_blocks for delete to authenticated using (blocker_id = auth.uid());
 
--- Reports: submitter can create and view own report; admins can review all.
+-- Reports: submitter can create open reports and view own report; admins can review all.
 create policy "Users submit reports"
-on public.member_reports for insert to authenticated with check (reporter_id = auth.uid());
+on public.member_reports for insert to authenticated
+with check (
+  reporter_id = auth.uid()
+  and status = 'open'
+  and (reported_user_id is null or reported_user_id <> auth.uid())
+  and (reported_user_id is not null or exchange_id is not null)
+);
 create policy "Users view own reports"
 on public.member_reports for select to authenticated using (reporter_id = auth.uid() or public.is_platform_admin());
 create policy "Admins update reports"
@@ -335,5 +393,8 @@ using (bucket_id = 'verification-private' and public.is_platform_admin());
 -- 3) Before production, add server-side state-transition validation for exchanges,
 --    reviewer assignment, report moderation and audit-event insertion.
 -- 4) Do not store government ID numbers or unnecessary sensitive data.
+-- 5) Configure Auth email confirmation, redirect URLs, rate limits and SMTP.
+-- 6) Add tested server-side RPCs/Edge Functions before enabling exchange status changes.
+-- 7) Review Storage policies and test with separate unverified, verified and admin accounts.
 
 
